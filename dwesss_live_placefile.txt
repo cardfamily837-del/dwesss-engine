@@ -1,5 +1,5 @@
 ; DWESSS Base v4.2 Live Chaser Placefile
-; Updated: 2026-12-13 07:12:31 UTC | Active Radars Scanned: 0
+; Updated: 2026-12-13 07:18:08 UTC | Active Radars Scanned: 0
 ; SAFETY NOTICE: Decision-support overlay only. Always follow official NWS warnings.
 Title: DWESSS Base v4.2 Tornado Viability
 Refresh: 3
