@@ -1,1 +1,7 @@
 
+arm-pyart
+boto3
+botocore
+scipy
+numpy
+requests
