@@ -1,1 +1,33 @@
+name: DWESSS Base 24/7 Radar Engine
+on:
+  schedule:
+    - cron: '*/5 * * * *'
+  workflow_dispatch:
+
+jobs:
+  update-dwesss:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run DWESSS Base v4.2 Engine
+        run: python dwesss_engine.py
+
+      - name: Commit and push updated Placefile and JSON
+        run: |
+          git config user.name "DWESSS Bot"
+          git config user.email "bot@dwesss.com"
+          git add dwesss_live_placefile.txt dwesss_live.json
+          git diff --quiet && git diff --staged --quiet || (git commit -m "Update live DWESSS Base feed" && git push)
 
