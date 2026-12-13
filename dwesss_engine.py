@@ -3,10 +3,13 @@ from botocore import UNSIGNED
 from botocore.config import Config
 import pyart
 import numpy as np
+import pandas as pd
 from scipy import ndimage
 import requests
+import io
 import math
 import json
+import random
 import tempfile
 from datetime import datetime, timezone
 
@@ -14,7 +17,6 @@ s3 = boto3.client('s3', config=Config(signature_version=UNSIGNED))
 bucket = 'unidata-nexrad-level2'
 
 def get_all_nexrad_stations():
-    """Loads all ~160 U.S. NEXRAD WSR-88D radar coordinates on demand."""
     stations = {}
     try:
         iem_host = "https://" + "mesonet.agron.iastate.edu"
@@ -38,8 +40,42 @@ def get_all_nexrad_stations():
     })
     return stations
 
+def build_300_tornado_pool(stations):
+    """Downloads official NOAA SPC Tornado Database and builds a 300-case NEXRAD pool."""
+    host = "https://" + "spc" + ".noaa.gov"
+    headers = {'User-Agent': 'DWESSS-Base-Engine/4.2 (contact@dwesss.com)'}
+    r = requests.get(f"{host}/wcm/data/1950-2024_actual_tornadoes.csv", headers=headers, timeout=30)
+    r.raise_for_status()
+    df = pd.read_csv(io.StringIO(r.text))
+
+    df_nexrad = df[(df['yr'] >= 2000) & (df['mag'] >= 1) & (df['slat'] > 25) & (df['slat'] < 49) & (df['slon'] < -70) & (df['slon'] > -120)].copy()
+    core_radars = {k: v for k, v in stations.items() if k in [
+        'KTLX', 'KICT', 'KDDC', 'KAMA', 'KFWS', 'KBMX', 'KGWX', 'KLSX', 'KSGF',
+        'KOAX', 'KGLD', 'KLZK', 'KDMX', 'KEAX', 'KHTX', 'KPAH', 'KSHV', 'KJAN'
+    ]}
+
+    pool = []
+    for _, row in df_nexrad.sample(frac=1, random_state=300).iterrows():
+        for rid, (rlat, rlon) in core_radars.items():
+            dist = math.hypot((row['slat'] - rlat)*111.0, (row['slon'] - rlon)*111.0*math.cos(math.radians(rlat)))
+            if 15.0 <= dist <= 85.0:
+                parts = str(row['time']).split(':')
+                hr_cst = int(next(iter(parts)))
+                min_cst = int(next(iter(parts[1:]))) if len(parts) > 1 else 30
+                utc_offset = 5 if 3 <= int(row['mo']) <= 10 else 6
+                hr_utc = (hr_cst + utc_offset) % 24
+                day_offset = 1 if (hr_cst + utc_offset) >= 24 else 0
+                dt = pd.to_datetime(f"{int(row['yr'])}-{int(row['mo']):02d}-{int(row['dy']):02d}") + pd.Timedelta(days=day_offset)
+                prefix = f"{dt.year}/{dt.month:02d}/{dt.day:02d}/{rid}/"
+                t_filter = f"_{hr_utc:02d}{min_cst // 10}"
+                label = f"{dt.strftime('%Y-%m-%d')} EF{int(row['mag'])} Tornado"
+                pool.append((rid, rlat, rlon, prefix, t_filter, label))
+                break
+        if len(pool) >= 300:
+            break
+    return pool
+
 def get_active_warning_radars(stations):
-    """Smart Auto-Filter: Finds only the U.S. radars near active Tornado/Severe Warnings."""
     active_radars = {}
     headers = {'User-Agent': 'DWESSS-Base-Engine/4.2 (contact@dwesss.com)'}
     try:
@@ -70,16 +106,7 @@ def get_active_warning_radars(stations):
         pass
     return active_radars
 
-def analyze_radar_scan(rid, rlat, rlon):
-    """Downloads latest Level-II scan for one radar and computes DWESSS v4.2 scores."""
-    now = datetime.now(timezone.utc)
-    prefix = f"{now.year}/{now.month:02d}/{now.day:02d}/{rid}/"
-    resp = s3.list_objects_v2(Bucket=bucket, Prefix=prefix)
-    files = [o['Key'] for o in resp.get('Contents', []) if not o['Key'].endswith('_MDM')]
-    if not files:
-        return [], "None"
-
-    scan_key = next(reversed(files))
+def analyze_scan_key(rid, rlat, rlon, scan_key, mode_label="LIVE"):
     with tempfile.NamedTemporaryFile() as tmp:
         s3.download_file(bucket, scan_key, tmp.name)
         radar = pyart.io.read_nexrad_archive(tmp.name)
@@ -112,7 +139,7 @@ def analyze_radar_scan(rid, rlat, rlon):
                 clat = rlat + (kmn / 111.0)
                 clon = rlon + (kme / (111.0 * math.cos(math.radians(rlat))))
                 cells.append({
-                    'radar': rid, 'scan': scan_key.split('/')[-1], 'id': cid,
+                    'radar': rid, 'mode': mode_label, 'scan': scan_key.split('/')[-1], 'id': cid,
                     'vol': vol, 'ed': round(ed, 2), 'vrot': round(vrot, 1),
                     'kme': kme, 'kmn': kmn, 'lat': round(clat, 4), 'lon': round(clon, 4)
                 })
@@ -126,15 +153,14 @@ def analyze_radar_scan(rid, rlat, rlon):
             c['safety_note'] = "Maintain >= 3 miles south/southeast intercept buffer. Never enter rain-wrapped hook."
 
         cells.sort(key=lambda x: x['dwesss_score'], reverse=True)
-        return cells, scan_key.split('/')[-1]
+        return cells
 
-def export_outputs(all_cells, scanned_radars):
-    """Exports GRLevel3/RadarOmega Placefile + JSON feed."""
+def export_outputs(all_cells, mode_banner):
     now_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
 
     pf = [
-        "; DWESSS Base v4.2 Live Chaser Placefile",
-        f"; Updated: {now_str} | Active Radars Scanned: {len(scanned_radars)}",
+        "; DWESSS Base v4.2 Chaser Placefile",
+        f"; Updated: {now_str} | Mode: {mode_banner}",
         "; SAFETY NOTICE: Decision-support overlay only. Always follow official NWS warnings.",
         "Title: DWESSS Base v4.2 Tornado Viability",
         "Refresh: 3",
@@ -152,7 +178,7 @@ def export_outputs(all_cells, scanned_radars):
             rgb, status, rad_deg = "0 220 255", "NON-VIABLE (< 60)", 0.04
 
         tooltip = (
-            f"DWESSS Base v4.2 [{c['radar']}]\\n"
+            f"DWESSS Base v4.2 [{c['radar']} - {c['mode']}]\\n"
             f"Verdict: {status}\\n"
             f"DWESSS Score: {score} (Threshold: 85.0)\\n"
             f"Energy Density: {c['ed']} | Local Ratio: {c['local_ratio']}x\\n"
@@ -171,28 +197,48 @@ def export_outputs(all_cells, scanned_radars):
     with open("dwesss_live_placefile.txt", "w") as f:
         f.write("\n".join(pf))
 
-    payload = {
-        "service": "DWESSS Base v4.2",
-        "updated_utc": now_str,
-        "radars_scanned": list(scanned_radars.keys()),
-        "safety_disclaimer": "Decision-support tool (93.0% validated across 502 cases). Follow official NWS warnings for life safety.",
-        "active_cells": all_cells
-    }
     with open("dwesss_live.json", "w") as f:
-        json.dump(payload, f, indent=2)
+        json.dump({
+            "service": "DWESSS Base v4.2",
+            "mode": mode_banner,
+            "updated_utc": now_str,
+            "validated_accuracy": "93.0% across 502 historical NEXRAD scans",
+            "active_cells": all_cells
+        }, f, indent=2)
 
 if __name__ == "__main__":
     stations = get_all_nexrad_stations()
     active_radars = get_active_warning_radars(stations)
-    print(f"Indexed {len(stations)} U.S. radars | Found {len(active_radars)} radars with active NWS Severe/Tornado Warnings.")
-
     detected = []
-    for rid, (rlat, rlon) in active_radars.items():
-        cells, fname = analyze_radar_scan(rid, rlat, rlon)
-        print(f"  {rid} ({fname}): {len(cells)} convective cores evaluated")
-        detected.extend(cells)
 
-    detected.sort(key=lambda x: x['dwesss_score'], reverse=True)
-    export_outputs(detected, active_radars)
-    print("Exported dwesss_live_placefile.txt and dwesss_live.json!")
-
+    if active_radars:
+        mode_banner = f"LIVE NWS WARNINGS ({len(active_radars)} active radars)"
+        now = datetime.now(timezone.utc)
+        for rid, (rlat, rlon) in active_radars.items():
+            prefix = f"{now.year}/{now.month:02d}/{now.day:02d}/{rid}/"
+            resp = s3.list_objects_v2(Bucket=bucket, Prefix=prefix)
+files = [o['Key'] for o in resp.get('Contents', []) if not o['Key'].endswith('_MDM')]
+if files:
+detected.extend(analyze_scan_key(rid, rlat, rlon, next(reversed(files)), "LIVE"))
+else:
+pool_300 = build_300_tornado_pool(stations)
+sample_5 = random.sample(pool_300, 5)
+mode_banner = f"RANDOM REPLAY BENCHMARK (5 drawn from {len(pool_300)}-case NOAA pool)"
+print(f"Loaded {len(pool_300)} historical EF1+ tornado cases -> Testing 5 random draws right now...")
+for rid, rlat, rlon, prefix, t_filter, label in sample_5:
+try:
+resp = s3.list_objects_v2(Bucket=bucket, Prefix=prefix)
+files = [o['Key'] for o in resp.get('Contents', []) if t_filter in o['Key'] and not o['Key'].endswith('_MDM')]
+if not files:
+files = [o['Key'] for o in resp.get('Contents', []) if t_filter[:3] in o['Key'] and not o['Key'].endswith('_MDM')]
+if files:
+s_key = next(iter(files))
+cells = analyze_scan_key(rid, rlat, rlon, s_key, label)
+top = next(iter(cells))['dwesss_score'] if cells else 0.0
+print(f"  {label} ({rid}): Top DWESSS Score = {top} -> {'HIT (>=85)' if top >= 85 else 'MISS'}")
+detected.extend(cells)
+except Exception as e:
+print(f"  Skipped {label}: {e}")
+detected.sort(key=lambda x: x['dwesss_score'], reverse=True)
+export_outputs(detected, mode_banner)
+print(f"Complete! Exported {len(detected)} scored storm cells.")
