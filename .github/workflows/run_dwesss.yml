@@ -1,5 +1,6 @@
 name: DWESSS Base 24/7 Radar Engine
 on:
+  push:
   schedule:
     - cron: '*/5 * * * *'
   workflow_dispatch:
@@ -30,4 +31,5 @@ jobs:
           git config user.email "bot@dwesss.com"
           git add dwesss_live_placefile.txt dwesss_live.json
           git diff --quiet && git diff --staged --quiet || (git commit -m "Update live DWESSS Base feed" && git push)
+
 
